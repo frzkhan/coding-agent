@@ -7,6 +7,8 @@ export interface Tool {
   readonly name: string;
   readonly description?: string;
   readonly parameters?: string;
+  /** Mutating tools set this so the host can gate them behind human approval. */
+  readonly requiresApproval?: boolean;
   run(args: Record<string, unknown>): Promise<ToolResult>;
 }
 

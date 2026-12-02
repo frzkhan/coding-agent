@@ -13,7 +13,8 @@ const configSchema = z.object({
   CONTEXT_TOKEN_LIMIT: z.coerce.number().int().min(2000).max(200000).default(24000),
   SHELL_ALLOWLIST: z.string().default("ls,pwd,rg,npm test,npx tsc"),
   SHELL_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120000).default(12000),
-  OLLAMA_BASE_URL: z.string().url().default("http://127.0.0.1:11434")
+  OLLAMA_BASE_URL: z.string().url().default("http://127.0.0.1:11434"),
+  APPROVAL_MODE: z.enum(["ask", "auto"]).default("ask")
 });
 
 export type AppConfig = {
@@ -26,6 +27,8 @@ export type AppConfig = {
   shellAllowlist: string[];
   shellTimeoutMs: number;
   ollamaBaseUrl: string;
+  /** "ask": prompt before writeFile / str_replace / shell. "auto": run them without asking. */
+  approvalMode: "ask" | "auto";
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -50,6 +53,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       .map((entry) => entry.trim())
       .filter(Boolean),
     shellTimeoutMs: parsed.data.SHELL_TIMEOUT_MS,
-    ollamaBaseUrl: parsed.data.OLLAMA_BASE_URL
+    ollamaBaseUrl: parsed.data.OLLAMA_BASE_URL,
+    approvalMode: parsed.data.APPROVAL_MODE
   };
 }

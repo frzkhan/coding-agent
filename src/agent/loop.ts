@@ -1,6 +1,7 @@
 import { compactMessagesToBudget, countMessageTokens, estimateTokens } from "./context.js";
 import { formatToolObservation } from "./prompts.js";
 import { LlmError } from "../errors.js";
+import type { ToolApprover } from "./approval.js";
 import type { AgentResult, AgentTokenUsage } from "./state.js";
 import type { ChatMessage, LlmClient, LlmResponse, TokenUsage } from "../llm/client.js";
 import type { ToolRegistry, ToolResult } from "../tools/types.js";
@@ -13,6 +14,8 @@ export type AgentLoopParams = {
   task?: string;
   messages?: ChatMessage[];
   contextTokenLimit?: number;
+  /** Consulted before any tool with requiresApproval runs. Omit to run without a gate. */
+  approveToolCall?: ToolApprover;
   onStep?: (step: number, info: string) => void;
   onModelChunk?: (step: number, chunk: string) => void;
 };
@@ -253,6 +256,40 @@ export async function runAgentLoop(params: AgentLoopParams): Promise<AgentResult
       });
       params.onStep?.(step, `Tool unavailable: ${requestedTool}`);
       continue;
+    }
+
+    if (tool.requiresApproval && params.approveToolCall) {
+      params.onStep?.(step, `Awaiting approval: ${requestedTool}`);
+      let decision;
+      try {
+        decision = await params.approveToolCall({
+          toolName: tool.name,
+          arguments: response.toolCall.arguments,
+          step
+        });
+      } catch (error) {
+        decision = { approved: false, feedback: error instanceof Error ? error.message : String(error) };
+      }
+      if (!decision.approved) {
+        const feedback = decision.feedback?.trim();
+        const result: ToolResult = {
+          ok: false,
+          output: [
+            `The user denied this ${tool.name} call; it was not executed.`,
+            feedback ? `User feedback: ${feedback}` : "",
+            "Do not retry the same call. Adjust your approach based on the feedback, or explain what you would need and finish."
+          ]
+            .filter(Boolean)
+            .join("\n")
+        };
+        messages.push({
+          role: "tool",
+          content: formatToolObservation(tool.name, result)
+        });
+        sawToolResult = true;
+        params.onStep?.(step, `Tool denied by user: ${requestedTool}${feedback ? ` (${summarizeText(feedback, 80)})` : ""}`);
+        continue;
+      }
     }
 
     params.onStep?.(step, `Calling tool: ${requestedTool}`);

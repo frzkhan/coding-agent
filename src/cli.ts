@@ -1,8 +1,9 @@
-import { createInterface } from "node:readline/promises";
+import { createInterface, type Interface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import chalk from "chalk";
 import { Command } from "commander";
 import ora from "ora";
+import { createInteractiveApprover, denyAllApprover, type ToolApprover } from "./agent/approval.js";
 import { buildFileTree } from "./agent/fileTree.js";
 import { runAgentLoop } from "./agent/loop.js";
 import { buildSystemPrompt } from "./agent/prompts.js";
@@ -34,6 +35,12 @@ type SessionState = {
   systemPrompt: string;
   llmClient: LlmClient;
   toolRegistry: ToolRegistry;
+  /** Skip the human approval gate for writeFile / str_replace / shell. */
+  autoApprove: boolean;
+  /** Tools the user approved with "always" during this session. */
+  alwaysApproved: Set<string>;
+  /** How to ask the user a question; undefined when no TTY is available. */
+  ask?: (prompt: string) => Promise<string>;
 };
 
 type RuntimeOptions = {
@@ -48,7 +55,8 @@ type SessionCommand =
   | { type: "tools" }
   | { type: "config" }
   | { type: "max"; value: number }
-  | { type: "dryrun"; value: boolean };
+  | { type: "dryrun"; value: boolean }
+  | { type: "approve"; value: "ask" | "auto" };
 
 function formatTokenUsage(usage: AgentTokenUsage): string {
   return `tokens: ${usage.totalTokens} total (${usage.inputTokens} in, ${usage.outputTokens} out, ${usage.source})`;
@@ -101,6 +109,7 @@ function shouldPersistStepInfo(info: string): boolean {
     info.startsWith("Tool succeeded:") ||
     info.startsWith("Tool failed:") ||
     info.startsWith("Tool unavailable:") ||
+    info.startsWith("Tool denied by user:") ||
     info.startsWith("Post-edit verify:") ||
     info.startsWith("Auto-verified") ||
     info.startsWith("Rejected final answer:") ||
@@ -119,7 +128,8 @@ export const SLASH_COMMANDS = [
   { command: "/tools", description: "List enabled tools" },
   { command: "/config", description: "Show current session config" },
   { command: "/max N", description: "Set max steps per turn" },
-  { command: "/dryrun on|off", description: "Toggle write/shell tools" }
+  { command: "/dryrun on|off", description: "Toggle write/shell tools" },
+  { command: "/approve ask|auto", description: "Ask before write/shell tools, or run them automatically" }
 ];
 
 export function parseSessionCommand(input: string): SessionCommand | null {
@@ -137,6 +147,9 @@ export function parseSessionCommand(input: string): SessionCommand | null {
 
   const dryRunMatch = text.match(/^\/dryrun\s+(on|off)$/);
   if (dryRunMatch) return { type: "dryrun", value: dryRunMatch[1] === "on" };
+
+  const approveMatch = text.match(/^\/approve\s+(ask|auto)$/);
+  if (approveMatch) return { type: "approve", value: approveMatch[1] as "ask" | "auto" };
 
   return null;
 }
@@ -185,6 +198,54 @@ function createRuntime(options: RuntimeOptions) {
   return { llmClient, toolRegistry, systemPrompt };
 }
 
+/** Ask a question on an existing readline, treating Ctrl-C as an empty answer (deny). */
+async function askOnReadline(rl: Interface, prompt: string): Promise<string> {
+  const ac = new AbortController();
+  const onSigInt = (): void => ac.abort();
+  process.once("SIGINT", onSigInt);
+  try {
+    return await rl.question(chalk.yellow(prompt), { signal: ac.signal });
+  } catch (err) {
+    if (ac.signal.aborted) {
+      console.log("");
+      return "";
+    }
+    throw err;
+  } finally {
+    process.removeListener("SIGINT", onSigInt);
+  }
+}
+
+async function askOnce(prompt: string): Promise<string> {
+  const rl = createInterface({ input, output });
+  try {
+    return await askOnReadline(rl, prompt);
+  } finally {
+    rl.close();
+  }
+}
+
+export function buildApprover(
+  session: Pick<SessionState, "autoApprove" | "alwaysApproved" | "ask">,
+  beforePrompt: () => void = () => {}
+): ToolApprover | undefined {
+  if (session.autoApprove) return undefined;
+  if (!session.ask) {
+    return denyAllApprover(
+      "Approval is required for this tool but no interactive terminal is available. The user can rerun with --yes or APPROVAL_MODE=auto."
+    );
+  }
+  const ask = session.ask;
+  return createInteractiveApprover({
+    ask,
+    alwaysApproved: session.alwaysApproved,
+    print: (text) => {
+      beforePrompt();
+      console.log(`\n${chalk.yellow("Approval needed")} ${text}`);
+    }
+  });
+}
+
 async function runSingleTurn(
   session: SessionState,
   task: string,
@@ -202,6 +263,7 @@ async function runSingleTurn(
     systemPrompt: session.systemPrompt,
     task,
     messages: session.messages,
+    approveToolCall: buildApprover(session, () => spinner?.stop()),
     onStep: (step, info) => {
       if (onStepOverride) {
         onStepOverride(step, info);
@@ -258,6 +320,7 @@ function printSessionHelp(): void {
   console.log(chalk.dim("/reset     Clear conversation history"));
   console.log(chalk.dim("/max N     Set max steps per turn"));
   console.log(chalk.dim("/dryrun on|off  Toggle write/shell tools"));
+  console.log(chalk.dim("/approve ask|auto  Ask before write/shell tools, or run them automatically"));
   console.log(chalk.dim("/tools     List enabled tools"));
   console.log(chalk.dim("/config    Show current session config"));
 }
@@ -267,6 +330,10 @@ function printSessionConfig(session: SessionState): void {
   console.log(chalk.dim(`maxSteps: ${session.maxSteps}`));
   console.log(chalk.dim(`contextTokenLimit: ${session.contextTokenLimit}`));
   console.log(chalk.dim(`dryRun: ${session.dryRun}`));
+  console.log(chalk.dim(`approval: ${session.autoApprove ? "auto" : "ask"}`));
+  if (session.alwaysApproved.size > 0) {
+    console.log(chalk.dim(`always approved: ${Array.from(session.alwaysApproved).join(", ")}`));
+  }
   console.log(chalk.dim(`tools: ${session.toolRegistry.listNames().join(", ")}`));
 }
 
@@ -282,11 +349,14 @@ export function resolveCliModes(params: {
   return { shouldPromptInteractively, shouldUseChat };
 }
 
-export function formatChatHeader(state: Pick<SessionState, "model" | "dryRun" | "maxSteps" | "contextTokenLimit">): string {
+export function formatChatHeader(
+  state: Pick<SessionState, "model" | "dryRun" | "maxSteps" | "contextTokenLimit"> & { autoApprove?: boolean }
+): string {
   return [
     chalk.cyan("coding-agent"),
     chalk.dim(`model: ${state.model}`),
     chalk.dim(`dry-run: ${state.dryRun ? "on" : "off"}`),
+    chalk.dim(`approval: ${state.autoApprove ? "auto" : "ask"}`),
     chalk.dim(`max steps: ${state.maxSteps}`),
     chalk.dim(`context: ${state.contextTokenLimit} tokens`)
   ].join("  ");
@@ -302,10 +372,12 @@ async function runChatSession(state: SessionState): Promise<number> {
     }
   });
 
+  state.ask = (prompt) => askOnReadline(rl, prompt);
+
   console.log(formatChatHeader(state));
   console.log(
     chalk.dim(
-      "Type a request. Session: /max N  /dryrun on|off  /config  /help  /reset  /tools  /exit\n"
+      "Type a request. Session: /max N  /dryrun on|off  /approve ask|auto  /config  /help  /reset  /tools  /exit\n"
     )
   );
 
@@ -361,6 +433,18 @@ async function runChatSession(state: SessionState): Promise<number> {
         console.log(chalk.green(`maxSteps set to ${state.maxSteps}.`));
         continue;
       }
+      if (command.type === "approve") {
+        state.autoApprove = command.value === "auto";
+        if (!state.autoApprove) state.alwaysApproved.clear();
+        console.log(
+          chalk.green(
+            state.autoApprove
+              ? "Approval set to auto: write/shell tools run without asking."
+              : "Approval set to ask: you will be prompted before write/shell tools run."
+          )
+        );
+        continue;
+      }
       if (command.type === "dryrun") {
         const config = loadConfig();
         const runtime = createRuntime({ dryRun: command.value, config });
@@ -402,13 +486,20 @@ export async function runCli(argv: string[]): Promise<number> {
     .argument("[task...]", "Task for the agent")
     .option("--max-steps <number>", "Override max steps", (value) => Number(value))
     .option("--dry-run", "Skip writeFile and shell tool execution")
+    .option("-y, --yes", "Run writeFile, str_replace and shell without asking for approval")
     .option("--interactive", "Always use interactive prompts")
     .option("--chat", "Start persistent chat session")
     .allowUnknownOption(false);
 
   program.parse(argv);
   const rawTask = (program.args as string[]).join(" ").trim();
-  const opts = program.opts() as { maxSteps?: number; dryRun?: boolean; interactive?: boolean; chat?: boolean };
+  const opts = program.opts() as {
+    maxSteps?: number;
+    dryRun?: boolean;
+    yes?: boolean;
+    interactive?: boolean;
+    chat?: boolean;
+  };
 
   const dryRun = Boolean(opts.dryRun);
   const canUseTty = process.stdin.isTTY && process.stdout.isTTY;
@@ -436,7 +527,10 @@ export async function runCli(argv: string[]): Promise<number> {
       model: config.model,
       systemPrompt: runtime.systemPrompt,
       llmClient: runtime.llmClient,
-      toolRegistry: runtime.toolRegistry
+      toolRegistry: runtime.toolRegistry,
+      autoApprove: Boolean(opts.yes) || config.approvalMode === "auto",
+      alwaysApproved: new Set<string>(),
+      ask: canUseTty ? askOnce : undefined
     };
 
     if (shouldUseChat) {

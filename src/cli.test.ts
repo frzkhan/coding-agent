@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildApprover,
   formatChatHeader,
   parseSessionCommand,
   resolveCliModes
@@ -18,6 +19,8 @@ describe("parseSessionCommand", () => {
   it("parses dryrun command", () => {
     expect(parseSessionCommand("/dryrun on")).toEqual({ type: "dryrun", value: true });
     expect(parseSessionCommand("/dryrun off")).toEqual({ type: "dryrun", value: false });
+    expect(parseSessionCommand("/approve ask")).toEqual({ type: "approve", value: "ask" });
+    expect(parseSessionCommand("/approve auto")).toEqual({ type: "approve", value: "auto" });
   });
 
   it("returns null for non-command input", () => {
@@ -78,5 +81,18 @@ describe("formatChatHeader", () => {
     expect(header).toContain("dry-run: on");
     expect(header).toContain("max steps: 7");
     expect(header).toContain("context: 12000 tokens");
+  });
+});
+
+describe("buildApprover", () => {
+  it("returns no gate when auto-approve is on", () => {
+    expect(buildApprover({ autoApprove: true, alwaysApproved: new Set() })).toBeUndefined();
+  });
+
+  it("denies when there is no terminal to ask", async () => {
+    const approver = buildApprover({ autoApprove: false, alwaysApproved: new Set() });
+    const decision = await approver!({ toolName: "shell", arguments: { command: "ls" }, step: 1 });
+    expect(decision.approved).toBe(false);
+    expect(decision.feedback).toContain("--yes");
   });
 });

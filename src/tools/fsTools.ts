@@ -31,6 +31,7 @@ export class WriteFileTool implements Tool {
   readonly name = "writeFile";
   readonly parameters = '{ "path": "relative/file.txt", "content": "full file contents" }';
   readonly description = "Create or overwrite a workspace file.";
+  readonly requiresApproval = true;
 
   constructor(private readonly workspaceRoot: string) {}
 
@@ -55,6 +56,7 @@ export class StrReplaceTool implements Tool {
   readonly name = "str_replace";
   readonly parameters = '{ "path": "relative/file.txt", "old_string": "exact unique text", "new_string": "replacement text" }';
   readonly description = "Replace exactly one occurrence in an existing file. Use readFile first if you need exact text.";
+  readonly requiresApproval = true;
 
   constructor(private readonly workspaceRoot: string) {}
 
